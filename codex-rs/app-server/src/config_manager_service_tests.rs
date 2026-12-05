@@ -3548,7 +3548,15 @@ async fn model_provider_list_allows_user_overrides_of_system_defaults() -> Resul
         assert_eq!(
             serde_json::to_value(response.data)?,
             serde_json::json!([
+                {
+                    "id": "huggingface", "name": "Hugging Face", "canEdit": false, "baseUrl": null,
+                    "settings": {"type": "customGateway", "auth": {"mode": "environmentVariable", "envKey": "HF_TOKEN"}},
+                },
                 {"id": "openai", "name": "OpenAI", "canEdit": false, "baseUrl":null, "settings":{"type":"openai"}},
+                {
+                    "id": "openrouter", "name": "OpenRouter", "canEdit": false, "baseUrl": null,
+                    "settings": {"type": "customGateway", "auth": {"mode": "environmentVariable", "envKey": "OPENROUTER_API_KEY"}},
+                },
                 {
                     "id": "team", "name": name,
                     "canEdit": can_edit, "baseUrl": "https://system.example.test/v1",

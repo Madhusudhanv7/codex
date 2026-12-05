@@ -1918,14 +1918,16 @@ fn bundled_xai_models_json_includes_documented_reasoning_metadata() {
 
     assert_eq!(grok_4_7.context_window, Some(500_000));
     // xAI accepts flat function tools, while Code Mode emits unsupported namespace tools.
-    assert!(response.models.iter().all(|model| {
-        model.tool_mode == Some(codex_protocol::openai_models::ToolMode::Direct)
-    }));
+    assert!(
+        response.models.iter().all(|model| {
+            model.tool_mode == Some(codex_protocol::openai_models::ToolMode::Direct)
+        })
+    );
     assert_eq!(
         grok_4_7
             .supported_reasoning_levels
             .iter()
-            .map(|level| level.effort)
+            .map(|level| level.effort.clone())
             .collect::<Vec<_>>(),
         vec![
             codex_protocol::openai_models::ReasoningEffort::Low,
@@ -1934,4 +1936,117 @@ fn bundled_xai_models_json_includes_documented_reasoning_metadata() {
             codex_protocol::openai_models::ReasoningEffort::XHigh,
         ]
     );
+}
+
+#[test]
+fn bundled_openrouter_and_huggingface_catalogs_fit_portable_responses() {
+    use codex_protocol::openai_models::ReasoningEffort;
+
+    for (label, response, allowed_efforts) in [
+        (
+            "OpenRouter",
+            crate::bundled_openrouter_models_response(),
+            // OpenRouter's Responses schema accepts none through xhigh.
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+            ],
+        ),
+        (
+            "Hugging Face",
+            crate::bundled_huggingface_models_response(),
+            // The Hugging Face router validates effort against low, medium, and high.
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+        ),
+    ] {
+        let response = response
+            .unwrap_or_else(|err| panic!("bundled {label} models.json should parse: {err}"));
+        assert!(
+            (10..=15).contains(&response.models.len()),
+            "{label} should bundle 10-15 coding models"
+        );
+        let mut slugs = std::collections::HashSet::new();
+        for (index, model) in response.models.iter().enumerate() {
+            assert!(
+                slugs.insert(model.slug.as_str()),
+                "{label} duplicates {}",
+                model.slug
+            );
+            assert_eq!(
+                model.priority, index as i32,
+                "{label} priorities follow file order"
+            );
+            // Namespace and custom tools are not part of the portable Responses subset.
+            assert_eq!(
+                model.tool_mode,
+                Some(codex_protocol::openai_models::ToolMode::Direct)
+            );
+            // apply_patch is wrapped as a function tool for these providers.
+            assert_eq!(
+                model.apply_patch_tool_type,
+                Some(codex_protocol::openai_models::ApplyPatchToolType::Freeform)
+            );
+            assert!(model.context_window.is_some_and(|window| window >= 131_072));
+            for level in &model.supported_reasoning_levels {
+                assert!(
+                    allowed_efforts.contains(&level.effort),
+                    "{label} {} advertises unsupported effort {:?}",
+                    model.slug,
+                    level.effort
+                );
+            }
+            if let Some(default) = &model.default_reasoning_level {
+                assert!(
+                    model
+                        .supported_reasoning_levels
+                        .iter()
+                        .any(|level| &level.effort == default),
+                    "{label} {} defaults to an effort it does not list",
+                    model.slug
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bundled_third_party_instructions_reference_only_portable_tools() {
+    for (label, response) in [
+        ("xAI", crate::bundled_xai_models_response()),
+        ("OpenRouter", crate::bundled_openrouter_models_response()),
+        ("Hugging Face", crate::bundled_huggingface_models_response()),
+    ] {
+        let response = response
+            .unwrap_or_else(|err| panic!("bundled {label} models.json should parse: {err}"));
+        for model in &response.models {
+            let instructions = model
+                .model_messages
+                .as_ref()
+                .and_then(|messages| messages.instructions_template.as_deref())
+                .unwrap_or_else(|| panic!("{label} {} should bundle instructions", model.slug));
+            // These providers have no harmony channels, Code Mode, or tool search, and
+            // namespaced tools arrive with flat names.
+            for stale in [
+                "functions.exec",
+                "`commentary` channel",
+                "`final` channel",
+                "tool_search",
+                "request_user_input_async",
+                "to `skills.read`",
+            ] {
+                assert!(
+                    !instructions.contains(stale),
+                    "{label} {} instructions mention `{stale}`",
+                    model.slug
+                );
+            }
+            assert!(instructions.contains("`apply_patch` tool"));
+        }
+    }
 }

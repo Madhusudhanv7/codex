@@ -1,10 +1,10 @@
 # circle-codex
 
 Unofficial fork of the OpenAI Codex Python SDK. It bundles a Codex CLI build
-that adds a built-in xAI (Grok) model provider.
+that adds built-in xAI (Grok), OpenRouter, and Hugging Face model providers.
 
-This project is not affiliated with, endorsed by, or supported by OpenAI or
-xAI. It is built from <https://github.com/ashish447344/codex>, a fork of
+This project is not affiliated with, endorsed by, or supported by OpenAI,
+xAI, OpenRouter, or Hugging Face. It is built from <https://github.com/ashish447344/codex>, a fork of
 <https://github.com/openai/codex>.
 
 Build Python applications that start Codex threads, run turns, stream progress,
@@ -41,6 +41,35 @@ with Codex(config) as codex:
     result = thread.run("Explain this repository in three bullets.")
     print(result.final_response)
 ```
+
+## Quickstart with OpenRouter or Hugging Face
+
+Both providers ship with a catalog of open-weight coding models (Kimi K3,
+GLM-5.3, DeepSeek V4.1 Flash, MiniMax M3.1 Flash, Qwen3.8, and others). Set
+the provider's key, then select it by ID:
+
+| Provider | `model_provider` | Key variable | Example `model` |
+| --- | --- | --- | --- |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `moonshotai/kimi-k3` |
+| Hugging Face Inference Providers | `huggingface` | `HF_TOKEN` | `moonshotai/Kimi-K3` |
+
+```python
+from openai_codex import Codex, CodexConfig, Sandbox
+
+config = CodexConfig(
+    config_overrides=('model_provider="openrouter"', 'model="z-ai/glm-5.3"'),
+)
+
+with Codex(config) as codex:
+    thread = codex.thread_start(sandbox=Sandbox.workspace_write)
+    result = thread.run("Explain this repository in three bullets.")
+    print(result.final_response)
+```
+
+The Hugging Face token needs the "Make calls to Inference Providers"
+permission. Both providers use their Responses API endpoints, so
+`openrouter` and `huggingface` are reserved IDs and cannot be redefined under
+`[model_providers]` in `config.toml`.
 
 ## Quickstart
 

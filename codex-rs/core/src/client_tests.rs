@@ -12,7 +12,6 @@ use super::X_CODEX_PARENT_THREAD_ID_HEADER;
 use super::X_CODEX_TURN_METADATA_HEADER;
 use super::X_CODEX_WINDOW_ID_HEADER;
 use super::X_OPENAI_SUBAGENT_HEADER;
-use super::xai_compatible_tools;
 use crate::AttestationContext;
 use crate::AttestationProvider;
 use crate::GenerateAttestationFuture;
@@ -57,6 +56,7 @@ use codex_protocol::mcp::McpAttributionStatus;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ExecutedToolCall;
+use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
@@ -2422,34 +2422,8 @@ async fn inference_tools_changes_follow_full_specs_across_turns() {
 }
 
 #[test]
-fn xai_compatible_tools_excludes_namespace_tools() {
-    let function = ResponsesApiTool {
-        name: "shell".into(),
-        description: "Run a shell command.".into(),
-        strict: false,
-        defer_loading: None,
-        parameters: JsonSchema::default(),
-        output_schema: None,
-    };
-    let namespace = codex_tools::ResponsesApiNamespace {
-        name: "unsupported_namespace".into(),
-        description: "xAI does not accept this Responses API tool shape.".into(),
-        tools: vec![codex_tools::ResponsesApiNamespaceTool::Function(
-            function.clone(),
-        )],
-    };
-
-    assert_eq!(
-        xai_compatible_tools(&[
-            ToolSpec::Function(function.clone()),
-            ToolSpec::Namespace(namespace),
-        ]),
-        vec![ToolSpec::Function(function)]
-    );
-}
-
-#[test]
-fn xai_responses_requests_omit_unsupported_tool_shapes() -> anyhow::Result<()> {
+fn xai_responses_requests_flatten_namespace_tools_and_omit_foreign_compaction() -> anyhow::Result<()>
+{
     let mut client = test_model_client(SessionSource::Cli);
     Arc::get_mut(&mut client.state)
         .expect("test client should have unique session state")
@@ -2510,9 +2484,17 @@ fn xai_responses_requests_omit_unsupported_tool_shapes() -> anyhow::Result<()> {
         )),
         "xAI requests must not replay compaction blobs from another provider"
     );
+    // xAI rejects namespace tools, so each namespaced function goes out as a flat function.
+    let mut flattened = function.clone();
+    flattened.name = "unsupported_namespace__shell".into();
+    flattened.description =
+        "xAI does not accept this Responses API tool shape.\n\nRun a shell command.".into();
     assert_eq!(
         serde_json::to_value(request)?["tools"],
-        serde_json::to_value(vec![ToolSpec::Function(function)])?
+        serde_json::to_value(vec![
+            ToolSpec::Function(function),
+            ToolSpec::Function(flattened),
+        ])?
     );
     Ok(())
 }
@@ -2663,5 +2645,292 @@ fn xai_responses_requests_pair_external_tool_outputs_only_on_the_wire() -> anyho
             .iter()
             .any(|item| item["name"] == "gitlab.get_project")
     );
+    Ok(())
+}
+
+fn client_for_provider(provider: ModelProviderInfo) -> ModelClient {
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state)
+        .expect("test client should have unique session state")
+        .provider = create_model_provider(provider, /*auth_manager*/ None);
+    client
+}
+
+fn build_request_json(client: &ModelClient, prompt: &Prompt) -> anyhow::Result<serde_json::Value> {
+    let request = client.build_responses_request(
+        prompt,
+        &test_model_info(),
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &test_responses_metadata_for_client(
+            client,
+            /*turn_id*/ None,
+            format!("{}:0", client.state.thread_id),
+            /*parent_thread_id*/ None,
+            TestCodexResponsesRequestKind::Turn,
+        ),
+        /*include_internal*/ true,
+    )?;
+    Ok(serde_json::to_value(request)?)
+}
+
+#[test]
+fn openrouter_requests_use_the_portable_responses_subset() -> anyhow::Result<()> {
+    let client = client_for_provider(ModelProviderInfo::create_openrouter_provider());
+    let function = ResponsesApiTool {
+        name: "shell".into(),
+        description: "Run a shell command.".into(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::default(),
+        output_schema: None,
+    };
+    let namespace = codex_tools::ResponsesApiNamespace {
+        name: "unsupported_namespace".into(),
+        description: "OpenRouter does not accept this Responses API tool shape.".into(),
+        tools: vec![codex_tools::ResponsesApiNamespaceTool::Function(
+            function.clone(),
+        )],
+    };
+    let prompt = Prompt {
+        input: vec![
+            ResponseItem::Compaction {
+                id: None,
+                encrypted_content: "foreign-compaction-blob".into(),
+                internal_chat_message_metadata_passthrough: None,
+            },
+            ResponseItem::Reasoning {
+                id: None,
+                summary: Vec::new(),
+                content: None,
+                encrypted_content: Some("openrouter-reasoning-blob".into()),
+                internal_chat_message_metadata_passthrough: None,
+            },
+        ],
+        tools: vec![
+            ToolSpec::Function(function.clone()),
+            ToolSpec::Namespace(namespace),
+        ]
+        .into(),
+        ..Default::default()
+    };
+
+    let request = build_request_json(&client, &prompt)?;
+
+    // OpenRouter's Responses endpoint is stateless and rejects `store: true`.
+    assert_eq!(request["store"], json!(false));
+    let mut flattened = function.clone();
+    flattened.name = "unsupported_namespace__shell".into();
+    flattened.description =
+        "OpenRouter does not accept this Responses API tool shape.\n\nRun a shell command.".into();
+    assert_eq!(
+        request["tools"],
+        serde_json::to_value(vec![
+            ToolSpec::Function(function),
+            ToolSpec::Function(flattened),
+        ])?
+    );
+    let input = request["input"]
+        .as_array()
+        .expect("request input should be an array");
+    assert!(
+        !input.iter().any(|item| item["type"] == "compaction"),
+        "OpenRouter requests must not replay compaction blobs from another provider"
+    );
+    assert_eq!(
+        input.last(),
+        Some(&json!({
+            "type": "reasoning",
+            "summary": [],
+            "encrypted_content": "openrouter-reasoning-blob",
+        }))
+    );
+    Ok(())
+}
+
+#[test]
+fn huggingface_requests_send_only_items_the_router_accepts() -> anyhow::Result<()> {
+    let client = client_for_provider(ModelProviderInfo::create_huggingface_provider());
+    let prompt = Prompt {
+        input: vec![
+            ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
+                id: None,
+                role: "user".to_string(),
+                content: vec![ContentItem::InputText {
+                    text: "list the files".to_string(),
+                }],
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            },
+            ResponseItem::Reasoning {
+                id: None,
+                summary: Vec::new(),
+                content: None,
+                encrypted_content: Some("reasoning-blob".into()),
+                internal_chat_message_metadata_passthrough: None,
+            },
+            ResponseItem::FunctionCall {
+                encrypted_content: None,
+                status: None,
+                id: None,
+                name: "shell".to_string(),
+                namespace: None,
+                arguments: "{\"command\":\"ls\"}".to_string(),
+                encrypted_function_args: None,
+                call_id: "call-1".to_string(),
+                internal_chat_message_metadata_passthrough: None,
+            },
+            ResponseItem::from(ResponseInputItem::FunctionCallOutput {
+                call_id: "call-1".to_string(),
+                output: FunctionCallOutputPayload::from_content_items(vec![
+                    FunctionCallOutputContentItem::InputText {
+                        text: "Cargo.toml".to_string(),
+                    },
+                    FunctionCallOutputContentItem::InputText {
+                        text: "src".to_string(),
+                    },
+                ]),
+            }),
+        ],
+        ..Default::default()
+    };
+    let original = serde_json::to_value(&prompt.input)?;
+
+    let request = build_request_json(&client, &prompt)?;
+
+    assert_eq!(request["store"], json!(false));
+    let input = request["input"]
+        .as_array()
+        .expect("request input should be an array");
+    assert!(
+        !input.iter().any(|item| item["type"] == "reasoning"),
+        "the Hugging Face router rejects reasoning input items"
+    );
+    let output = input
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("function output should be sent");
+    // The router types function outputs as strings.
+    assert_eq!(output["output"], json!("Cargo.toml\nsrc"));
+    assert!(input.iter().any(|item| item["type"] == "function_call"));
+    assert!(
+        input
+            .iter()
+            .any(|item| item["role"] == "user" && item["content"][0]["text"] == "list the files")
+    );
+    // Only the wire copy changes; saved history keeps the structured result.
+    assert_eq!(serde_json::to_value(&prompt.input)?, original);
+    Ok(())
+}
+
+#[test]
+fn portable_requests_replay_freeform_and_namespaced_calls_as_functions() -> anyhow::Result<()> {
+    let apply_patch = crate::tools::handlers::apply_patch_spec::create_apply_patch_freeform_tool(
+        /*include_environment_id*/ false,
+    );
+    let lookup = ResponsesApiTool {
+        name: "lookup".into(),
+        description: "Look up an issue.".into(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::default(),
+        output_schema: None,
+    };
+    let prompt = Prompt {
+        input: vec![
+            ResponseItem::CustomToolCall {
+                encrypted_content: None,
+                id: None,
+                status: None,
+                call_id: "patch-1".to_string(),
+                name: "apply_patch".to_string(),
+                namespace: None,
+                input: "*** Begin Patch\n*** End Patch".to_string(),
+                internal_chat_message_metadata_passthrough: None,
+            },
+            ResponseItem::CustomToolCallOutput {
+                id: None,
+                call_id: "patch-1".to_string(),
+                name: None,
+                output: FunctionCallOutputPayload::from_text("Done!".to_string()),
+                internal_chat_message_metadata_passthrough: None,
+            },
+            ResponseItem::FunctionCall {
+                encrypted_content: None,
+                status: None,
+                id: None,
+                name: "lookup".to_string(),
+                namespace: Some("mcp__jira".to_string()),
+                arguments: "{}".to_string(),
+                encrypted_function_args: None,
+                call_id: "lookup-1".to_string(),
+                internal_chat_message_metadata_passthrough: None,
+            },
+        ],
+        tools: vec![
+            apply_patch,
+            ToolSpec::Namespace(codex_tools::ResponsesApiNamespace {
+                name: "mcp__jira".into(),
+                description: "Tools from Jira.".into(),
+                tools: vec![codex_tools::ResponsesApiNamespaceTool::Function(lookup)],
+            }),
+        ]
+        .into(),
+        ..Default::default()
+    };
+
+    // Hugging Face is the strictest router: it drops any item type it cannot parse.
+    for provider in [
+        ModelProviderInfo::create_huggingface_provider(),
+        ModelProviderInfo::create_openrouter_provider(),
+    ] {
+        let client = client_for_provider(provider);
+        let request = build_request_json(&client, &prompt)?;
+        let tool_names = request["tools"]
+            .as_array()
+            .expect("tools should be an array")
+            .iter()
+            .map(|tool| (tool["type"].clone(), tool["name"].clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_names,
+            vec![
+                (json!("function"), json!("apply_patch")),
+                (json!("function"), json!("mcp__jira__lookup")),
+            ]
+        );
+        let calls = request["input"]
+            .as_array()
+            .expect("request input should be an array")
+            .iter()
+            .filter(|item| item["type"] != "message")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            vec![
+                json!({
+                    "type": "function_call",
+                    "name": "apply_patch",
+                    "arguments": json!({"input": "*** Begin Patch\n*** End Patch"}).to_string(),
+                    "call_id": "patch-1",
+                }),
+                json!({
+                    "type": "function_call_output",
+                    "call_id": "patch-1",
+                    "output": "Done!",
+                }),
+                json!({
+                    "type": "function_call",
+                    "name": "mcp__jira__lookup",
+                    "arguments": "{}",
+                    "call_id": "lookup-1",
+                }),
+            ]
+        );
+    }
     Ok(())
 }

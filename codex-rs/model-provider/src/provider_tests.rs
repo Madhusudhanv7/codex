@@ -245,6 +245,57 @@ async fn xai_provider_uses_its_static_catalog_and_supported_capabilities() {
     );
 }
 
+#[tokio::test]
+async fn openrouter_and_huggingface_providers_use_their_static_catalogs() {
+    for (info, first_model, auxiliary_model, model_count) in [
+        (
+            ModelProviderInfo::create_openrouter_provider(),
+            "moonshotai/kimi-k3",
+            "deepseek/deepseek-v4.1-flash-1017",
+            14,
+        ),
+        (
+            ModelProviderInfo::create_huggingface_provider(),
+            "moonshotai/Kimi-K3",
+            "deepseek-ai/DeepSeek-V4-Pro",
+            13,
+        ),
+    ] {
+        let provider = create_model_provider(info, /*auth_manager*/ None);
+        let models = provider
+            .models_manager_without_cache(/*config_model_catalog*/ None)
+            .list_models(
+                RefreshStrategy::InMemory,
+                HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            )
+            .await;
+        let slugs = models
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(slugs.len(), model_count);
+        assert_eq!(slugs.first(), Some(&first_model));
+        // Background work must run on a model the catalog actually lists.
+        assert!(slugs.contains(&auxiliary_model));
+        assert_eq!(provider.approval_review_preferred_model(), auxiliary_model);
+        assert_eq!(
+            provider.memory_extraction_preferred_model(),
+            auxiliary_model
+        );
+        assert_eq!(
+            provider.capabilities(),
+            ProviderCapabilities {
+                reasoning_summaries: false,
+                image_generation: false,
+                web_search: false,
+                external_web_access: false,
+                remote_compaction: RemoteCompactionSupport::Unsupported,
+            }
+        );
+    }
+}
+
 #[test]
 fn configured_provider_uses_luna_for_approval_review_with_api_key_auth() {
     let provider = create_model_provider(

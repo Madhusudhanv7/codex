@@ -29,6 +29,7 @@ use tokio::time::Instant;
 use tokio::time::timeout;
 use tracing::debug;
 use tracing::trace;
+use tracing::warn;
 
 const X_REASONING_INCLUDED_HEADER: &str = "x-reasoning-included";
 const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
@@ -109,23 +110,54 @@ pub fn spawn_response_stream(
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct ResponseCompleted {
+    // Third-party Responses gateways do not all echo the response id on completion.
+    #[serde(default, deserialize_with = "null_as_default")]
     id: String,
+    // Usage shapes vary across providers, so it is parsed separately and never fails the turn.
     #[serde(default)]
-    usage: Option<ResponseCompletedUsage>,
+    usage: Option<Value>,
     usage_metadata: Option<ResponseUsageMetadata>,
     #[serde(default)]
     end_turn: Option<bool>,
 }
 
+impl ResponseCompleted {
+    fn token_usage(&self) -> Option<ResponseCompletedUsage> {
+        let usage = self.usage.as_ref().filter(|usage| !usage.is_null())?;
+        match serde_json::from_value::<ResponseCompletedUsage>(usage.clone()) {
+            Ok(usage) => Some(usage),
+            Err(error) => {
+                warn!("ignoring unparseable response usage: {error}");
+                None
+            }
+        }
+    }
+}
+
+/// Token usage as reported on completion. Counts default to zero because OpenAI-compatible
+/// providers omit or null out fields they do not track (cached or reasoning tokens).
 #[derive(Debug, Deserialize)]
 struct ResponseCompletedUsage {
+    #[serde(default, deserialize_with = "null_as_default")]
     input_tokens: i64,
+    #[serde(default)]
     input_tokens_details: Option<ResponseCompletedInputTokensDetails>,
+    #[serde(default, deserialize_with = "null_as_default")]
     output_tokens: i64,
+    #[serde(default)]
     output_tokens_details: Option<ResponseCompletedOutputTokensDetails>,
-    total_tokens: i64,
+    #[serde(default)]
+    total_tokens: Option<i64>,
     #[serde(default)]
     codex_rollout_budget_units: Option<serde_json::Number>,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl From<ResponseCompletedUsage> for TokenUsage {
@@ -140,7 +172,9 @@ impl From<ResponseCompletedUsage> for TokenUsage {
                 .output_tokens_details
                 .map(|d| d.reasoning_tokens)
                 .unwrap_or(0),
-            total_tokens: val.total_tokens,
+            total_tokens: val
+                .total_tokens
+                .unwrap_or(val.input_tokens + val.output_tokens),
             codex_rollout_budget_units: val.codex_rollout_budget_units,
         }
     }
@@ -148,13 +182,15 @@ impl From<ResponseCompletedUsage> for TokenUsage {
 
 #[derive(Debug, Default, Deserialize)]
 struct ResponseCompletedInputTokensDetails {
+    #[serde(default, deserialize_with = "null_as_default")]
     cached_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     cache_write_tokens: i64,
 }
 
 #[derive(Debug, Deserialize)]
 struct ResponseCompletedOutputTokensDetails {
+    #[serde(default, deserialize_with = "null_as_default")]
     reasoning_tokens: i64,
 }
 
@@ -167,6 +203,10 @@ pub struct ResponsesStreamEvent {
     response: Option<Value>,
     response_id: Option<Value>,
     error: Option<Value>,
+    // The Responses `error` event carries `code` and `message` at the top level; some
+    // backends nest them under `error` instead.
+    code: Option<Value>,
+    message: Option<String>,
     item: Option<Value>,
     item_id: Option<String>,
     call_id: Option<String>,
@@ -372,23 +412,96 @@ impl ResponsesEventError {
     }
 }
 
+/// Fills in fields that OpenAI-compatible gateways leave out of otherwise valid output
+/// items, so a reasoning item or tool call is not dropped over a cosmetic difference.
+/// Items already in OpenAI's shape pass through unchanged.
+fn normalize_output_item(mut item: Value) -> Value {
+    let Some(fields) = item.as_object_mut() else {
+        return item;
+    };
+    match fields.get("type").and_then(Value::as_str) {
+        Some("reasoning") => {
+            if fields.get("summary").is_none_or(Value::is_null) {
+                fields.insert("summary".to_string(), Value::Array(Vec::new()));
+            }
+        }
+        Some("function_call") => {
+            if let Some(arguments) = fields
+                .get("arguments")
+                .filter(|arguments| !arguments.is_string())
+                .cloned()
+            {
+                let arguments = if arguments.is_null() {
+                    "{}".to_string()
+                } else {
+                    arguments.to_string()
+                };
+                fields.insert("arguments".to_string(), Value::String(arguments));
+            }
+            if fields.get("call_id").is_none_or(Value::is_null)
+                && let Some(id) = fields.get("id").filter(|id| id.is_string()).cloned()
+            {
+                fields.insert("call_id".to_string(), id);
+            }
+        }
+        _ => {}
+    }
+    item
+}
+
 pub fn process_responses_event(
     event: ResponsesStreamEvent,
 ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
     match event.kind.as_str() {
         "error" => {
-            if let Some(error) =
-                parse_terminal_provider_error(event.error.as_ref(), /*status*/ None)
-            {
+            let error = event.error.or_else(|| {
+                (event.code.is_some() || event.message.is_some()).then(|| {
+                    serde_json::json!({
+                        "code": event.code,
+                        "message": event.message,
+                    })
+                })
+            });
+            if let Some(error) = parse_terminal_provider_error(error.as_ref(), /*status*/ None) {
                 return Err(ResponsesEventError::Api(error));
+            }
+            // Keep the provider's message so a stream that then closes reports why, rather
+            // than only "stream closed before response.completed". A later completion wins.
+            if let Some(mut error) = error.filter(|error| {
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| !message.trim().is_empty())
+            }) {
+                // Gateways such as OpenRouter report numeric codes; classify them as text.
+                if let Some(code) = error
+                    .get("code")
+                    .filter(|code| !code.is_string() && !code.is_null())
+                    .map(ToString::to_string)
+                {
+                    error["code"] = Value::String(code);
+                }
+                return Err(ResponsesEventError::Api(parse_failed_response(Some(
+                    serde_json::json!({ "error": error }),
+                ))));
             }
         }
         "response.output_item.done" => {
             if let Some(item_val) = event.item {
-                if let Ok(item) = serde_json::from_value::<ResponseItem>(item_val) {
-                    return Ok(Some(ResponseEvent::OutputItemDone(item)));
+                let item_type = item_val
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .chars()
+                    .take(64)
+                    .collect::<String>();
+                match serde_json::from_value::<ResponseItem>(normalize_output_item(item_val)) {
+                    Ok(item) => return Ok(Some(ResponseEvent::OutputItemDone(item))),
+                    // A dropped item can be a tool call, so make the loss visible in logs.
+                    Err(error) => {
+                        warn!("failed to parse {item_type} item from output_item.done: {error}")
+                    }
                 }
-                debug!("failed to parse ResponseItem from output_item.done");
             }
         }
         "response.output_text.delta" => {
@@ -427,10 +540,11 @@ pub fn process_responses_event(
             }
         }
         "response.reasoning_text.delta" => {
-            if let (Some(delta), Some(content_index)) = (event.delta, event.content_index) {
+            if let Some(delta) = event.delta {
                 return Ok(Some(ResponseEvent::ReasoningContentDelta {
                     delta,
-                    content_index,
+                    // Open-weight model gateways stream a single reasoning part and may omit it.
+                    content_index: event.content_index.unwrap_or(0),
                 }));
             }
         }
@@ -501,9 +615,10 @@ pub fn process_responses_event(
                         if let Some(metadata) = metadata {
                             resp.usage_metadata.get_or_insert_default().metadata = Some(metadata);
                         }
+                        let token_usage = resp.token_usage().map(Into::into);
                         return Ok(Some(ResponseEvent::Completed {
                             response_id: resp.id,
-                            token_usage: resp.usage.map(Into::into),
+                            token_usage,
                             usage_metadata: resp.usage_metadata,
                             end_turn: if interrupted {
                                 Some(false)
@@ -522,7 +637,9 @@ pub fn process_responses_event(
         }
         "response.output_item.added" => {
             if let Some(item_val) = event.item {
-                if let Ok(item) = serde_json::from_value::<ResponseItem>(item_val) {
+                if let Ok(item) =
+                    serde_json::from_value::<ResponseItem>(normalize_output_item(item_val))
+                {
                     return Ok(Some(ResponseEvent::OutputItemAdded(item)));
                 }
                 debug!("failed to parse ResponseItem from output_item.added");
@@ -911,6 +1028,148 @@ mod tests {
                 total_tokens: 110,
                 codex_rollout_budget_units: serde_json::Number::from_f64(2.5),
             }
+        );
+    }
+
+    #[test]
+    fn third_party_usage_tolerates_missing_and_null_counts() {
+        // Shapes seen from OpenAI-compatible gateways serving open-weight models.
+        for (usage, expected_total, expected_cached, expected_reasoning) in [
+            (json!({"input_tokens": 12, "output_tokens": 3}), 15, 0, 0),
+            (
+                json!({
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": null},
+                    "output_tokens": 3,
+                    "output_tokens_details": {},
+                    "total_tokens": null,
+                    "cost": 0.0001,
+                }),
+                15,
+                0,
+                0,
+            ),
+            (
+                json!({
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": 8},
+                    "output_tokens": 3,
+                    "output_tokens_details": {"reasoning_tokens": 2},
+                    "total_tokens": 15,
+                }),
+                15,
+                8,
+                2,
+            ),
+        ] {
+            let usage: ResponseCompletedUsage =
+                serde_json::from_value(usage.clone()).expect("usage should parse");
+            let usage = TokenUsage::from(usage);
+            assert_eq!(
+                (
+                    usage.total_tokens,
+                    usage.cached_input_tokens,
+                    usage.reasoning_output_tokens
+                ),
+                (expected_total, expected_cached, expected_reasoning)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_survives_missing_id_and_unparseable_usage() {
+        let events = run_sse(vec![json!({
+            "type": "response.completed",
+            "response": {"usage": {"input_tokens": "many"}},
+        })])
+        .await;
+
+        assert_matches!(
+            events.as_slice(),
+            [ResponseEvent::Completed {
+                response_id,
+                token_usage: None,
+                ..
+            }] if response_id.is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_error_event_message_survives_a_closed_stream() {
+        for event in [
+            // The Responses `error` event shape: code and message at the top level.
+            json!({"type": "error", "code": "upstream_error", "message": "Provider returned error"}),
+            // Gateways that nest the error and use numeric codes.
+            json!({"type": "error", "error": {"code": 502, "message": "Provider returned error"}}),
+        ] {
+            let body = format!("event: error\ndata: {event}\n\n");
+            let events = collect_events(&[body.as_bytes()]).await;
+
+            assert_matches!(
+                events.as_slice(),
+                [Err(ApiError::Retryable { message, .. })] if message == "Provider returned error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn error_event_is_ignored_when_the_response_completes() {
+        let events = run_sse(vec![
+            json!({"type": "error", "message": "transient provider hiccup"}),
+            json!({"type": "response.completed", "response": {"id": "resp-1"}}),
+        ])
+        .await;
+
+        assert_matches!(events.as_slice(), [ResponseEvent::Completed { .. }]);
+    }
+
+    #[tokio::test]
+    async fn reasoning_text_delta_without_content_index_is_streamed() {
+        let events = run_sse(vec![
+            json!({"type": "response.reasoning_text.delta", "delta": "thinking"}),
+            json!({"type": "response.completed", "response": {"id": "resp-1"}}),
+        ])
+        .await;
+
+        assert_matches!(
+            events.first(),
+            Some(ResponseEvent::ReasoningContentDelta { delta, content_index: 0 })
+                if delta == "thinking"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_items_with_missing_fields_still_parse() {
+        let events = run_sse(vec![
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "plan"}],
+                },
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "id": "call_7",
+                    "name": "exec_command",
+                    "arguments": {"cmd": "ls"},
+                },
+            }),
+            json!({"type": "response.completed", "response": {"id": "resp-1"}}),
+        ])
+        .await;
+
+        assert_matches!(
+            &events[0],
+            ResponseEvent::OutputItemDone(ResponseItem::Reasoning { summary, content: Some(content), .. })
+                if summary.is_empty() && content.len() == 1
+        );
+        assert_matches!(
+            &events[1],
+            ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, arguments, .. })
+                if call_id == "call_7" && arguments == r#"{"cmd":"ls"}"#
         );
     }
 

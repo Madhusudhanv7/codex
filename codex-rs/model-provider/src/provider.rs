@@ -35,12 +35,13 @@ use crate::auth::auth_manager_for_provider;
 use crate::auth::resolve_provider_auth;
 use crate::auth::resolve_provider_auth_for_scope;
 use crate::auth::uses_fedramp_api_key;
+use crate::bundled_catalog_provider::BundledCatalog;
+use crate::bundled_catalog_provider::BundledCatalogModelProvider;
 use crate::combined_auth::compose_auth;
 use crate::gcp::GcpModelProvider;
 use crate::models_endpoint::OpenAiModelsEndpoint;
 use crate::request_setup::resolve_request_auth;
 use crate::workspace_routing::WorkspaceRoutingContext;
-use crate::xai::XaiModelProvider;
 
 /// Current app-visible account state for a model provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,9 +466,23 @@ pub(crate) fn create_model_provider_with_runtime(
     if provider_info.is_gcp() {
         return Arc::new(GcpModelProvider::new(provider_info, auth_manager));
     }
-    if provider_info.is_xai() {
-        // xAI supplies Responses-compatible inference but needs a static Codex metadata catalog.
-        return Arc::new(XaiModelProvider::new(provider_info, auth_manager));
+    // These hosted providers supply Responses-compatible inference but need a static Codex
+    // metadata catalog, since their public model endpoints omit picker and tooling metadata.
+    let bundled_catalog = if provider_info.is_xai() {
+        Some(BundledCatalog::Xai)
+    } else if provider_info.is_openrouter() {
+        Some(BundledCatalog::OpenRouter)
+    } else if provider_info.is_huggingface() {
+        Some(BundledCatalog::HuggingFace)
+    } else {
+        None
+    };
+    if let Some(catalog) = bundled_catalog {
+        return Arc::new(BundledCatalogModelProvider::new(
+            provider_info,
+            auth_manager,
+            catalog,
+        ));
     }
     Arc::new(ConfiguredModelProvider::new(
         provider_info,

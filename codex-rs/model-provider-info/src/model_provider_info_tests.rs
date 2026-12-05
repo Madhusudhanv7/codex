@@ -402,6 +402,40 @@ fn test_create_xai_provider() {
 }
 
 #[test]
+fn test_create_openrouter_and_huggingface_providers() {
+    for (provider, name, base_url, env_key) in [
+        (
+            ModelProviderInfo::create_openrouter_provider(),
+            OPENROUTER_PROVIDER_NAME,
+            OPENROUTER_API_BASE_URL,
+            "OPENROUTER_API_KEY",
+        ),
+        (
+            ModelProviderInfo::create_huggingface_provider(),
+            HUGGINGFACE_PROVIDER_NAME,
+            HUGGINGFACE_API_BASE_URL,
+            "HF_TOKEN",
+        ),
+    ] {
+        assert_eq!(provider.name, name);
+        assert_eq!(provider.base_url.as_deref(), Some(base_url));
+        assert_eq!(provider.env_key.as_deref(), Some(env_key));
+        assert_eq!(provider.wire_api, WireApi::Responses);
+        assert!(provider.uses_portable_responses_subset());
+        assert!(!provider.is_openai());
+        assert!(!provider.requires_openai_auth);
+        assert!(!provider.supports_websockets);
+    }
+    assert!(ModelProviderInfo::create_openrouter_provider().is_openrouter());
+    assert!(ModelProviderInfo::create_huggingface_provider().is_huggingface());
+    assert!(ModelProviderInfo::create_xai_provider().uses_portable_responses_subset());
+    assert!(
+        !ModelProviderInfo::create_openai_provider(/*base_url*/ None)
+            .uses_portable_responses_subset()
+    );
+}
+
+#[test]
 fn test_create_amazon_bedrock_runtime_provider() {
     let mut expected = ModelProviderInfo::create_amazon_bedrock_provider(/*aws*/ None);
     expected.name = "Amazon Bedrock Runtime".to_string();
@@ -510,6 +544,29 @@ fn test_built_in_model_providers_include_xai() {
 
     assert!(xai.is_xai());
     assert_eq!(xai.base_url.as_deref(), Some(XAI_API_BASE_URL));
+}
+
+#[test]
+fn test_built_in_model_providers_include_openrouter_and_huggingface() {
+    let providers = built_in_model_providers(/*openai_base_url*/ None);
+
+    let openrouter = providers
+        .get(OPENROUTER_PROVIDER_ID)
+        .expect("OpenRouter provider should be built in");
+    assert!(openrouter.is_openrouter());
+    assert_eq!(
+        openrouter.base_url.as_deref(),
+        Some(OPENROUTER_API_BASE_URL)
+    );
+
+    let huggingface = providers
+        .get(HUGGINGFACE_PROVIDER_ID)
+        .expect("Hugging Face provider should be built in");
+    assert!(huggingface.is_huggingface());
+    assert_eq!(
+        huggingface.base_url.as_deref(),
+        Some(HUGGINGFACE_API_BASE_URL)
+    );
 }
 
 #[test]

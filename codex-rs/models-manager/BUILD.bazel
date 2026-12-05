@@ -5,7 +5,9 @@ codex_rust_crate(
     compile_data = [
         "models.json",
         "prompt.md",
-        # The xAI provider loads this static metadata at compile time.
+        # The xAI, OpenRouter, and Hugging Face providers load this static metadata at compile time.
+        "huggingface_models.json",
+        "openrouter_models.json",
         "xai_models.json",
     ],
     crate_name = "codex_models_manager",

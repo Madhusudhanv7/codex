@@ -85,6 +85,9 @@ use codex_protocol::auth::AuthMode;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::config_types::Verbosity as VerbosityConfig;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
+use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
@@ -130,6 +133,7 @@ use crate::context::BaseInstructionsFragment;
 use crate::context::ContextualUserFragment;
 use crate::cyber_access_program;
 use crate::feedback_tags;
+use crate::portable_tools::PortableToolNames;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::subagent_header_value;
 use crate::util::emit_feedback_auth_recovery_tags;
@@ -192,18 +196,6 @@ fn session_telemetry_for_request(
             .as_ref()
             .and_then(|reasoning| reasoning.effort.as_ref()),
     )
-}
-
-/// xAI's Responses API accepts top-level function tools but rejects Codex's
-/// OpenAI-specific `namespace` and `custom` tool wire formats. Keep the
-/// registered tools intact for local dispatch while advertising only the
-/// compatible subset to xAI.
-fn xai_compatible_tools(tools: &[ToolSpec]) -> Vec<ToolSpec> {
-    tools
-        .iter()
-        .filter(|tool| matches!(tool, ToolSpec::Function(_)))
-        .cloned()
-        .collect()
 }
 
 /// Session-scoped state shared by all [`ModelClient`] clones.
@@ -997,31 +989,76 @@ impl ModelClient {
                 }
             });
         }
-        let is_openai = self.state.provider.info().is_openai();
-        let is_xai = self.state.provider.info().is_xai();
-        if is_xai {
-            // xAI compaction blobs are opaque and valid only when returned by xAI's
-            // `/responses/compact` endpoint. This provider uses Codex's local compaction,
-            // whose plaintext summary remains in history, so never replay a foreign blob.
+        let provider_info = self.state.provider.info();
+        let is_openai = provider_info.is_openai();
+        let is_xai = provider_info.is_xai();
+        let is_huggingface = provider_info.is_huggingface();
+        let uses_portable_responses_subset = provider_info.uses_portable_responses_subset();
+        // These providers accept only top-level function tools. Flatten namespaced tools and
+        // wrap freeform tools on the wire; the stream restores calls to the original shapes.
+        let portable_tool_names =
+            uses_portable_responses_subset.then(|| PortableToolNames::new(&prompt.tools));
+        if let Some(portable_tool_names) = &portable_tool_names {
+            // Compaction blobs are opaque and valid only for the provider that minted them.
+            // These providers use Codex's local compaction, whose plaintext summary remains
+            // in history, so never replay a foreign blob.
             input.retain(|item| {
                 !matches!(
                     item,
                     ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
                 )
             });
-            // xAI types a reasoning item's `content` as a sequence. Codex serializes a
-            // missing value as `"content": null`, which xAI rejects with a misleading
-            // "Could not decode the compaction blob" 400. An empty list makes serde omit
-            // the key; the encrypted blob is untouched and saved history is unchanged.
-            for item in &mut input {
-                if let ResponseItem::Reasoning { content, .. } = item
-                    && content.is_none()
-                {
-                    *content = Some(Vec::new());
+            // Replayed namespaced and freeform calls must use the same wire names as the
+            // advertised tools.
+            portable_tool_names.encode_history(&mut input);
+            if is_huggingface {
+                // The Hugging Face router validates input against a narrower item union
+                // (messages, function calls, and their outputs) and rejects the whole
+                // request on any other item. It also replays no reasoning, so drop
+                // reasoning items and any item types it cannot parse.
+                input.retain(|item| {
+                    matches!(
+                        item,
+                        ResponseItem::Message { .. }
+                            | ResponseItem::FunctionCall { .. }
+                            | ResponseItem::FunctionCallOutput { .. }
+                    )
+                });
+                // Message content is limited to text and images, and function outputs must
+                // be strings; flatten structured tool results to their text on the wire only.
+                for item in &mut input {
+                    match item {
+                        ResponseItem::Message { content, .. } => {
+                            content.retain(|part| !matches!(part, ContentItem::InputAudio { .. }));
+                        }
+                        ResponseItem::FunctionCallOutput { output, .. }
+                            if output.text_content().is_none() =>
+                        {
+                            let text = output.body.to_text().unwrap_or_default();
+                            *output = FunctionCallOutputPayload {
+                                body: FunctionCallOutputBody::Text(text),
+                                success: output.success,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                // xAI and OpenRouter type a reasoning item's `content` as a sequence.
+                // Codex serializes a missing value as `"content": null`, which xAI rejects
+                // with a misleading "Could not decode the compaction blob" 400. An empty
+                // list makes serde omit the key; the encrypted blob is untouched and saved
+                // history is unchanged.
+                for item in &mut input {
+                    if let ResponseItem::Reasoning { content, .. } = item
+                        && content.is_none()
+                    {
+                        *content = Some(Vec::new());
+                    }
                 }
             }
-            // The SDK accepts external tool results without a preceding call ID. xAI
-            // requires each function output to match a function call. Pair these
+            // The SDK accepts external tool results without a preceding call ID. These
+            // providers require each function output to match a function call. Pair these
             // only in the outgoing request; saved history and SDK notifications
             // must retain the original lower-authority external message.
             let mut paired = Vec::with_capacity(input.len());
@@ -1063,7 +1100,7 @@ impl ModelClient {
                     });
                     *call_id = Some(generated_call_id);
                     *name = None;
-                    // xAI identifies the result by call_id; the SDK's source
+                    // The provider identifies the result by call_id; the SDK's source
                     // name/namespace remain in the untouched history item.
                     *namespace = None;
                 }
@@ -1078,10 +1115,11 @@ impl ModelClient {
             self.state.thread_id.to_string().as_bytes(),
         );
         let mut prefix = Vec::new();
-        // xAI rejects namespace and custom tools even when Code Mode is disabled.
-        // Filter only the outgoing representation; the local tool registry still owns dispatch.
-        let xai_tools = is_xai.then(|| xai_compatible_tools(&prompt.tools));
-        let request_tools = xai_tools.as_deref().unwrap_or(&prompt.tools);
+        // Rewrite only the outgoing representation; the local tool registry still owns dispatch.
+        let portable_tools = portable_tool_names
+            .as_ref()
+            .map(|names| names.encode_tools(&prompt.tools));
+        let request_tools = portable_tools.as_deref().unwrap_or(&prompt.tools);
         let tools = if model_info.use_responses_lite {
             if !request_tools.is_empty() {
                 let tools = create_tools_json_for_responses_lite(request_tools)?;
@@ -1187,7 +1225,8 @@ impl ModelClient {
             parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
             reasoning: Some(reasoning),
             // Ask xAI to retain responses server-side so they can be looked up by id;
-            // every other provider keeps Codex's stateless default.
+            // every other provider keeps Codex's stateless default. OpenRouter in
+            // particular rejects `store: true` with a 400.
             store: is_xai,
             stream: true,
             stream_options,
@@ -1199,6 +1238,23 @@ impl ModelClient {
             access_programs: None,
         };
         Ok(request)
+    }
+
+    /// Restores flattened and wrapped tool calls for providers that use the portable
+    /// Responses subset. It runs first so other interceptors, history, and the tool router
+    /// see Codex's own namespaced and freeform call shapes.
+    fn add_portable_tool_restorer(
+        &self,
+        prompt: &Prompt,
+        interceptors: &mut Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
+    ) {
+        if !self.state.provider.info().uses_portable_responses_subset() {
+            return;
+        }
+        let names = PortableToolNames::new(&prompt.tools);
+        if !names.is_empty() {
+            interceptors.insert(0, names.into_interceptor());
+        }
     }
 
     fn prepare_response_items_for_request(&self, input: &mut [ResponseItem]) {
@@ -1957,13 +2013,15 @@ impl ResponsesHttpExecutor<'_> {
             let request_session_telemetry =
                 session_telemetry_for_request(session_telemetry, &request);
             options.extra_headers.extend(responses_headers);
-            let interceptors = crate::model_request::prepare(
+            let mut interceptors = crate::model_request::prepare(
                 &self.client.request_contributors,
                 &self.client.state.thread_id.to_string(),
                 &model_info.slug,
                 codex_extension_api::ModelRequestKind::Generation,
                 &mut request.client_metadata,
             );
+            self.client
+                .add_portable_tool_restorer(prompt, &mut interceptors);
             let inference_trace_attempt = inference_trace.start_attempt();
             inference_trace_attempt.add_request_headers(&mut options.extra_headers);
             if let Some(input) = tool_metadata::bounded_input(&request, &request.input) {
@@ -2266,6 +2324,9 @@ impl ModelClientSession {
                 },
                 &mut ws_payload.client_metadata,
             );
+            let mut interceptors = interceptors;
+            self.client
+                .add_portable_tool_restorer(prompt, &mut interceptors);
             let mut ws_request = ResponsesWsRequest::ResponseCreate(ws_payload);
             stamp_ws_stream_request_start_ms(&mut ws_request);
             let ResponsesWsRequest::ResponseCreate(payload) = &ws_request;
