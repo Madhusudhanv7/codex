@@ -17,11 +17,13 @@ use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_NAME;
+use codex_model_provider_info::HUGGINGFACE_PROVIDER_ID;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_NAME;
+use codex_model_provider_info::OPENROUTER_PROVIDER_ID;
 use codex_model_provider_info::XAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
 use std::collections::BTreeSet;
@@ -95,7 +97,12 @@ impl ConfigManager {
             // Local OSS built-ins cannot have configured provider tables.
             .filter(|id| !matches!(*id, OLLAMA_OSS_PROVIDER_ID | LMSTUDIO_OSS_PROVIDER_ID))
             // Built-in cloud providers are selectable even without a config.toml entry.
-            .chain([OPENAI_PROVIDER_ID, XAI_PROVIDER_ID])
+            .chain([
+                OPENAI_PROVIDER_ID,
+                XAI_PROVIDER_ID,
+                OPENROUTER_PROVIDER_ID,
+                HUGGINGFACE_PROVIDER_ID,
+            ])
             .collect();
         let data = ids
             .into_iter()

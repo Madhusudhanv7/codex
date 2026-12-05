@@ -647,7 +647,7 @@ def test_source_sdk_package_declares_stable_documentation() -> None:
         "readme_is_stable": "# circle-codex\n" in readme,
         "local_license_file": (ROOT / "LICENSE").exists(),
     } == {
-        "description": "Unofficial Codex Python SDK fork with a built-in xAI provider",
+        "description": "Unofficial Codex Python SDK fork with built-in xAI, OpenRouter, and Hugging Face providers",
         "is_stable": True,
         "license": "Apache-2.0",
         "documentation": "https://github.com/ashish447344/codex/tree/main/sdk/python/docs",

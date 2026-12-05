@@ -1,4 +1,8 @@
-//! xAI Responses provider routing and its bundled model catalog.
+//! Routing for built-in third-party Responses providers whose model catalogs ship with Codex.
+//!
+//! xAI, OpenRouter, and Hugging Face serve OpenAI-compatible Responses endpoints, but none of
+//! their public `/models` endpoints expose the Codex-specific metadata (reasoning levels, tool
+//! mode, truncation policy, instructions) that the model picker and request builder need.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,23 +21,59 @@ use crate::provider::ModelProviderFuture;
 use crate::provider::ProviderAccountResult;
 use crate::provider::ProviderAccountState;
 
-const XAI_DEFAULT_MODEL: &str = "grok-4.7";
-
-/// Runtime provider for xAI's OpenAI-compatible Responses API.
-#[derive(Clone, Debug)]
-pub(crate) struct XaiModelProvider {
-    info: ModelProviderInfo,
-    auth_manager: Option<Arc<AuthManager>>,
+/// Which bundled catalog backs a provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BundledCatalog {
+    Xai,
+    OpenRouter,
+    HuggingFace,
 }
 
-impl XaiModelProvider {
+impl BundledCatalog {
+    /// Model used for background work (approval review and memory) on this provider.
+    fn auxiliary_model(self) -> &'static str {
+        match self {
+            Self::Xai => "grok-4.7",
+            // Strong coding results at a small fraction of the flagship price.
+            Self::OpenRouter => "deepseek/deepseek-v4.1-flash-1017",
+            Self::HuggingFace => "deepseek-ai/DeepSeek-V4-Pro",
+        }
+    }
+
+    fn models(self) -> ModelsResponse {
+        let (label, parsed) = match self {
+            Self::Xai => ("xAI", codex_models_manager::bundled_xai_models_response()),
+            Self::OpenRouter => (
+                "OpenRouter",
+                codex_models_manager::bundled_openrouter_models_response(),
+            ),
+            Self::HuggingFace => (
+                "Hugging Face",
+                codex_models_manager::bundled_huggingface_models_response(),
+            ),
+        };
+        parsed.unwrap_or_else(|error| panic!("bundled {label} models.json should parse: {error}"))
+    }
+}
+
+/// Runtime provider for a hosted Responses API whose model metadata is bundled with Codex.
+#[derive(Clone, Debug)]
+pub(crate) struct BundledCatalogModelProvider {
+    info: ModelProviderInfo,
+    auth_manager: Option<Arc<AuthManager>>,
+    catalog: BundledCatalog,
+}
+
+impl BundledCatalogModelProvider {
     pub(crate) fn new(
         provider_info: ModelProviderInfo,
         auth_manager: Option<Arc<AuthManager>>,
+        catalog: BundledCatalog,
     ) -> Self {
         Self {
             info: provider_info,
             auth_manager,
+            catalog,
         }
     }
 
@@ -43,22 +83,16 @@ impl XaiModelProvider {
             None => None,
         }
     }
-
-    fn default_model_catalog() -> ModelsResponse {
-        // xAI's public model endpoint does not expose the metadata Codex needs for its picker.
-        codex_models_manager::bundled_xai_models_response()
-            .unwrap_or_else(|error| panic!("bundled xAI models.json should parse: {error}"))
-    }
 }
 
-impl ModelProvider for XaiModelProvider {
+impl ModelProvider for BundledCatalogModelProvider {
     fn info(&self) -> &ModelProviderInfo {
         &self.info
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            // xAI returns encrypted reasoning content instead of OpenAI reasoning summaries.
+            // These providers return encrypted or raw reasoning instead of OpenAI summaries.
             reasoning_summaries: false,
             image_generation: false,
             web_search: false,
@@ -68,15 +102,15 @@ impl ModelProvider for XaiModelProvider {
     }
 
     fn approval_review_preferred_model(&self) -> &'static str {
-        XAI_DEFAULT_MODEL
+        self.catalog.auxiliary_model()
     }
 
     fn memory_extraction_preferred_model(&self) -> &'static str {
-        XAI_DEFAULT_MODEL
+        self.catalog.auxiliary_model()
     }
 
     fn memory_consolidation_preferred_model(&self) -> &'static str {
-        XAI_DEFAULT_MODEL
+        self.catalog.auxiliary_model()
     }
 
     fn auth_manager(&self) -> Option<Arc<AuthManager>> {
@@ -84,12 +118,12 @@ impl ModelProvider for XaiModelProvider {
     }
 
     fn auth(&self) -> ModelProviderFuture<'_, Option<CodexAuth>> {
-        Box::pin(XaiModelProvider::auth(self))
+        Box::pin(BundledCatalogModelProvider::auth(self))
     }
 
     fn account_state(&self) -> ProviderAccountResult {
         Ok(ProviderAccountState {
-            // xAI API keys are environment-scoped rather than Codex account credentials.
+            // API keys for these providers are environment-scoped, not Codex account credentials.
             account: None,
             requires_openai_auth: false,
         })
@@ -105,9 +139,10 @@ impl ModelProvider for XaiModelProvider {
         } else {
             codex_models_manager::ModelOrigin::Provider
         };
+        let catalog = self.catalog;
         Arc::new(StaticModelsManager::new(
             self.auth_manager.clone(),
-            config_model_catalog.unwrap_or_else(Self::default_model_catalog),
+            config_model_catalog.unwrap_or_else(|| catalog.models()),
             origin,
         ))
     }

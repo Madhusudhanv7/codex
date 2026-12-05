@@ -15,6 +15,8 @@ const CLEARED_AUTH_ENV: &[(&str, Option<&str>)] = &[
     ("OPENAI_IDENTITY_TOKEN_FILE", None),
     ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
     ("XAI_API_KEY", None),
+    ("OPENROUTER_API_KEY", None),
+    ("HF_TOKEN", None),
 ];
 
 #[tokio::test]
@@ -48,8 +50,14 @@ async fn list_without_provider_definitions_returns_built_in_cloud_providers() ->
             list,
             json!({
                 "data": [
+                    {"id":"huggingface", "name":"Hugging Face", "canEdit":false,
+                        "baseUrl":null, "settings":{"type":"customGateway",
+                        "auth":{"mode":"environmentVariable", "envKey":"HF_TOKEN"}}},
                     {"id":"openai", "name":"OpenAI", "canEdit":false,
                         "baseUrl":base_url, "settings":{"type":"openai"}},
+                    {"id":"openrouter", "name":"OpenRouter", "canEdit":false,
+                        "baseUrl":null, "settings":{"type":"customGateway",
+                        "auth":{"mode":"environmentVariable", "envKey":"OPENROUTER_API_KEY"}}},
                     {"id":"xai", "name":"xAI", "canEdit":false,
                         "baseUrl":null, "settings":{"type":"customGateway",
                         "auth":{"mode":"environmentVariable", "envKey":"XAI_API_KEY"}}}
@@ -141,8 +149,16 @@ base_url = "https://managed.example.test"
                     "baseUrl":null, "settings":{"type":"gcp", "projectId":null, "location":null, "credentialFile":null},
                 },
                 {
+                    "id":"huggingface", "name":"Hugging Face", "canEdit":false,
+                    "baseUrl":null, "settings":{"type":"customGateway", "auth":{"mode":"environmentVariable", "envKey":"HF_TOKEN"}},
+                },
+                {
                     "id":"openai", "name":"OpenAI", "canEdit":false,
                     "baseUrl":null, "settings":{"type":"openai"},
+                },
+                {
+                    "id":"openrouter", "name":"OpenRouter", "canEdit":false,
+                    "baseUrl":null, "settings":{"type":"customGateway", "auth":{"mode":"environmentVariable", "envKey":"OPENROUTER_API_KEY"}},
                 },
                 {
                     "id":"query", "name":"Query gateway", "canEdit":true,

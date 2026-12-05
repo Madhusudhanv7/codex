@@ -5,12 +5,12 @@ build-backend = "uv_build"
 [project]
 name = "circle-codex"
 version = "0.0.0-dev"
-description = "Unofficial Codex Python SDK fork with a built-in xAI provider"
+description = "Unofficial Codex Python SDK fork with built-in xAI, OpenRouter, and Hugging Face providers"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Ashish Verma" }]
-keywords = ["codex", "sdk", "llm", "ai", "agents", "xai", "grok"]
+keywords = ["codex", "sdk", "llm", "ai", "agents", "xai", "grok", "openrouter", "huggingface"]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",

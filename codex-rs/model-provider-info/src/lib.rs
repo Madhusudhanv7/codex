@@ -87,6 +87,12 @@ pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex"
 pub const XAI_PROVIDER_NAME: &str = "xAI";
 pub const XAI_PROVIDER_ID: &str = "xai";
 pub const XAI_API_BASE_URL: &str = "https://api.x.ai/v1";
+pub const OPENROUTER_PROVIDER_NAME: &str = "OpenRouter";
+pub const OPENROUTER_PROVIDER_ID: &str = "openrouter";
+pub const OPENROUTER_API_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const HUGGINGFACE_PROVIDER_NAME: &str = "Hugging Face";
+pub const HUGGINGFACE_PROVIDER_ID: &str = "huggingface";
+pub const HUGGINGFACE_API_BASE_URL: &str = "https://router.huggingface.co/v1";
 pub const AMAZON_BEDROCK_PROVIDER_NAME: &str = "Amazon Bedrock";
 pub const AMAZON_BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
 pub const AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME: &str = "Amazon Bedrock Runtime";
@@ -651,6 +657,66 @@ other non-default provider fields are not supported"
         }
     }
 
+    /// Creates the built-in OpenRouter provider so users select it by ID without defining it in
+    /// config. OpenRouter's Responses endpoint is stateless and rejects `store: true`.
+    pub fn create_openrouter_provider() -> ModelProviderInfo {
+        Self::create_hosted_responses_provider(
+            OPENROUTER_PROVIDER_NAME,
+            OPENROUTER_API_BASE_URL,
+            "OPENROUTER_API_KEY",
+            "Create an API key at https://openrouter.ai/settings/keys and set OPENROUTER_API_KEY in your environment.",
+        )
+    }
+
+    /// Creates the built-in Hugging Face Inference Providers router so users select it by ID
+    /// without defining it in config.
+    pub fn create_huggingface_provider() -> ModelProviderInfo {
+        Self::create_hosted_responses_provider(
+            HUGGINGFACE_PROVIDER_NAME,
+            HUGGINGFACE_API_BASE_URL,
+            "HF_TOKEN",
+            "Create a fine-grained token with the \"Make calls to Inference Providers\" permission at https://huggingface.co/settings/tokens and set HF_TOKEN in your environment.",
+        )
+    }
+
+    /// Shared shape for hosted gateways that speak the Responses API with a bearer API key.
+    fn create_hosted_responses_provider(
+        name: &str,
+        base_url: &str,
+        env_key: &str,
+        env_key_instructions: &str,
+    ) -> ModelProviderInfo {
+        ModelProviderInfo {
+            name: name.into(),
+            base_url: Some(base_url.into()),
+            model_catalog_url: None,
+            env_key: Some(env_key.into()),
+            env_key_instructions: Some(env_key_instructions.into()),
+            experimental_bearer_token: None,
+            auth: None,
+            gateway_oauth: None,
+            aws: None,
+            wire_api: WireApi::Responses,
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            // Open-weight reasoning models routed through these gateways can think for
+            // several minutes before streaming their first output event.
+            stream_idle_timeout_ms: Some(1_800_000),
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+            supports_standalone_web_search: false,
+            capabilities: None,
+            project_id: None,
+            location: None,
+            credential_file: None,
+            include_internal_metadata: false,
+        }
+    }
+
     pub fn create_amazon_bedrock_provider(
         aws: Option<ModelProviderAwsAuthInfo>,
     ) -> ModelProviderInfo {
@@ -750,6 +816,23 @@ other non-default provider fields are not supported"
         self.name == XAI_PROVIDER_NAME
     }
 
+    /// Identifies the built-in OpenRouter provider independently of the configurable provider ID.
+    pub fn is_openrouter(&self) -> bool {
+        self.name == OPENROUTER_PROVIDER_NAME
+    }
+
+    /// Identifies the built-in Hugging Face router independently of the configurable provider ID.
+    pub fn is_huggingface(&self) -> bool {
+        self.name == HUGGINGFACE_PROVIDER_NAME
+    }
+
+    /// Built-in third-party providers that accept only the portable subset of the Responses
+    /// wire format: flat function tools, function outputs paired with a call, and no compaction
+    /// blobs minted by another provider.
+    pub fn uses_portable_responses_subset(&self) -> bool {
+        self.is_xai() || self.is_openrouter() || self.is_huggingface()
+    }
+
     pub fn supports_codex_backend_routes(&self) -> bool {
         self.is_openai()
             && self.base_url.as_deref().is_none_or(|base_url| {
@@ -800,6 +883,8 @@ pub fn built_in_model_providers(
     use ModelProviderInfo as P;
     let openai_provider = P::create_openai_provider(openai_base_url);
     let xai_provider = P::create_xai_provider();
+    let openrouter_provider = P::create_openrouter_provider();
+    let huggingface_provider = P::create_huggingface_provider();
     let amazon_bedrock_provider = P::create_amazon_bedrock_provider(/*aws*/ None);
     let amazon_bedrock_runtime_provider =
         P::create_amazon_bedrock_runtime_provider(/*aws*/ None);
@@ -810,6 +895,8 @@ pub fn built_in_model_providers(
     [
         (OPENAI_PROVIDER_ID, openai_provider),
         (XAI_PROVIDER_ID, xai_provider),
+        (OPENROUTER_PROVIDER_ID, openrouter_provider),
+        (HUGGINGFACE_PROVIDER_ID, huggingface_provider),
         (AMAZON_BEDROCK_PROVIDER_ID, amazon_bedrock_provider),
         (GCP_PROVIDER_ID, gcp_provider),
         (
